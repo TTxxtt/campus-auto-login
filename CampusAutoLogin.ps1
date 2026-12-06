@@ -524,8 +524,88 @@ function Check-Connection {
 }
 
 # Window
+function New-CampusIcon {
+    # Multi-size Windows ICO from assets/campus-wifi.svg. Embed it so the script can still be updated on its own.
+    $packed = [System.IO.MemoryStream]::new([Convert]::FromBase64String(@'
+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
+t6NuV7udrXb/P2BCRmBOSwAA
+'@))
+    $stream = [System.IO.MemoryStream]::new()
+    $gzip = [System.IO.Compression.GZipStream]::new($packed, [System.IO.Compression.CompressionMode]::Decompress)
+    try {
+        $gzip.CopyTo($stream)
+        $stream.Position = 0
+        $icon = [System.Drawing.Icon]::new($stream, [System.Windows.Forms.SystemInformation]::SmallIconSize)
+        try { return $icon.Clone() }
+        finally { $icon.Dispose() }
+    }
+    finally {
+        $gzip.Dispose()
+        $stream.Dispose()
+    }
+}
+
+$appIcon = New-CampusIcon
 $form = New-Object System.Windows.Forms.Form
 $form.Text = $script:AppName
+$form.Icon = $appIcon
 $form.Size = New-Object System.Drawing.Size(590, 570)
 $form.MinimumSize = New-Object System.Drawing.Size(590, 570)
 $form.MaximumSize = New-Object System.Drawing.Size(590, 570)
@@ -673,34 +753,15 @@ $exitMenuItem = New-Object System.Windows.Forms.MenuItem('退出程序并停止�
 [void]$trayMenu.MenuItems.Add('-')
 [void]$trayMenu.MenuItems.Add($exitMenuItem)
 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
-$notifyIcon.Icon = [System.Drawing.SystemIcons]::Application
+$notifyIcon.Icon = $appIcon
 $notifyIcon.Text = $script:AppName
 $notifyIcon.ContextMenu = $trayMenu
 $notifyIcon.Visible = $true
 
-# A visible recovery control avoids relying solely on the Windows notification
-# area, which may suppress tray icons on some desktop configurations.
-$restoreForm = New-Object System.Windows.Forms.Form
-$restoreForm.Text = '校园网守护'
-$restoreForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
-$restoreForm.Size = New-Object System.Drawing.Size(174, 64)
-$restoreForm.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-$restoreForm.ShowInTaskbar = $false
-$restoreForm.TopMost = $true
-$restoreForm.MaximizeBox = $false
-$restoreForm.MinimizeBox = $false
-$restoreForm.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
-$restoreButton = New-Object System.Windows.Forms.Button
-$restoreButton.Text = '打开校园网守护'
-$restoreButton.Location = New-Object System.Drawing.Point(9, 7)
-$restoreButton.Size = New-Object System.Drawing.Size(144, 29)
-$restoreForm.Controls.Add($restoreButton)
-
 function Show-MainWindow {
-    $restoreForm.Hide()
     $form.ShowInTaskbar = $true
-    $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
     $form.Show()
+    $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
     $form.TopMost = $true
     $form.Activate()
     $form.BringToFront()
@@ -709,14 +770,8 @@ function Show-MainWindow {
 
 function Hide-ToNotificationArea {
     $notifyIcon.Visible = $true
-    # Keep a normal Windows taskbar button as the primary recovery route.
-    # Some Windows builds hide notification-area icons, which could otherwise make
-    # a hidden form impossible to reach.
-    $restoreForm.Hide()
-    $form.ShowInTaskbar = $true
-    if ($form.WindowState -ne [System.Windows.Forms.FormWindowState]::Minimized) {
-        $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
-    }
+    $form.Hide()
+    $form.ShowInTaskbar = $false
 }
 
 $script:SavedSettings = Read-Settings
@@ -831,10 +886,8 @@ $clearButton.Add_Click({
 })
 
 $form.Add_Resize({
-    if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
-        $notifyIcon.Visible = $true
-        $restoreForm.Hide()
-        $form.ShowInTaskbar = $true
+    if ($form.Visible -and $form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
+        Hide-ToNotificationArea
     }
 })
 
@@ -848,8 +901,6 @@ $form.Add_FormClosing({
         Hide-ToNotificationArea
     }
     else {
-        $restoreForm.Hide()
-        $restoreForm.Dispose()
         $notifyIcon.Visible = $false
         $notifyIcon.Dispose()
     }
@@ -860,14 +911,6 @@ $notifyIcon.Add_MouseClick({
     param($sender, $eventArgs)
     if ($eventArgs.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
         Show-MainWindow
-    }
-})
-$restoreButton.Add_Click({ Show-MainWindow })
-$restoreForm.Add_FormClosing({
-    param($sender, $eventArgs)
-    if (-not $script:AllowExit) {
-        $eventArgs.Cancel = $true
-        $restoreForm.Hide()
     }
 })
 $exitMenuItem.Add_Click({
@@ -898,6 +941,11 @@ $form.Add_Shown({
 
 # Show the main form explicitly, then run an application-level message loop.
 # This loop remains alive when the form is hidden in the notification area.
-$form.Show()
-[System.Windows.Forms.Application]::Run()
+try {
+    $form.Show()
+    [System.Windows.Forms.Application]::Run()
+}
+finally {
+    $appIcon.Dispose()
+}
 
