@@ -12,6 +12,7 @@ Add-Type -AssemblyName System.Security
 
 $ErrorActionPreference = 'Stop'
 $script:AppName = '校园网自动登录'
+$script:PortalUserAgent = 'CampusAutoLogin/2.0 (Windows)'
 $script:ConfigDirectory = Join-Path $env:APPDATA 'CampusAutoLogin'
 $script:ConfigPath = Join-Path $script:ConfigDirectory 'settings.json'
 $script:StartupPath = Join-Path ([Environment]::GetFolderPath('Startup')) 'CampusAutoLogin.cmd'
@@ -156,16 +157,41 @@ function Set-AutoStart {
 function Invoke-GetText {
     param(
         [Parameter(Mandatory = $true)][string] $Url,
-        [int] $TimeoutSeconds = 8
+        [Parameter(Mandatory = $true)][string] $Operation,
+        [string] $Referer
     )
 
-    $request = [System.Net.WebRequest]::Create($Url)
-    $request.Timeout = $TimeoutSeconds * 1000
-    $request.ReadWriteTimeout = $TimeoutSeconds * 1000
+    $request = [System.Net.HttpWebRequest]::Create($Url)
+    $request.Timeout = 8000
+    $request.ReadWriteTimeout = 8000
     $request.Proxy = $null
-    $request.UserAgent = 'CampusAutoLogin/1.0'
-    $response = $request.GetResponse()
+    $request.AllowAutoRedirect = $false
+    $request.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+    $request.UserAgent = $script:PortalUserAgent
+    if ($Referer) { $request.Referer = $Referer }
     try {
+        $response = $request.GetResponse()
+    }
+    catch {
+        # The URL can contain encoded credentials. Report the status without including it.
+        $failure = $_.Exception
+        while ($failure -and $failure -isnot [System.Net.WebException]) {
+            $failure = $failure.InnerException
+        }
+        if ($failure.Response) {
+            $errorResponse = $failure.Response
+            try { throw ('{0}失败（HTTP {1}）。' -f $Operation, [int]$errorResponse.StatusCode) }
+            finally { $errorResponse.Dispose() }
+        }
+        if ($failure.Status -eq [System.Net.WebExceptionStatus]::Timeout) {
+            throw "$Operation 超时。"
+        }
+        throw "$Operation 失败，请确认已连接校园网。"
+    }
+    try {
+        if ([int]$response.StatusCode -ne 200) {
+            throw ('{0}失败（HTTP {1}）。' -f $Operation, [int]$response.StatusCode)
+        }
         $reader = New-Object System.IO.StreamReader($response.GetResponseStream(), [System.Text.Encoding]::UTF8)
         try { return $reader.ReadToEnd() }
         finally { $reader.Dispose() }
@@ -193,10 +219,19 @@ function Test-PublicInternet {
     }
 }
 
-function ConvertFrom-Jsonp([string] $Text) {
-    $match = [regex]::Match($Text.Trim(), '^[^(]*\((?<json>.*)\)\s*$', [System.Text.RegularExpressions.RegexOptions]::Singleline)
-    if (-not $match.Success) { throw '认证服务器返回了无法识别的数据。' }
-    return $match.Groups['json'].Value | ConvertFrom-Json
+function ConvertFrom-PortalResponse([string] $Text) {
+    $payload = $Text.Trim()
+    $match = [regex]::Match($payload, '^[\w$.]+\s*\((?<json>.*)\)\s*;?$', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    if ($match.Success) { $payload = $match.Groups['json'].Value }
+
+    try {
+        $result = $payload | ConvertFrom-Json -ErrorAction Stop
+        if ($result -is [pscustomobject]) { return $result }
+    }
+    catch {
+        # A captive portal or proxy can return HTML. Do not log the response body.
+    }
+    throw '认证服务器返回了无法识别的数据。'
 }
 
 function Join-QueryString([System.Collections.IDictionary] $Parameters) {
@@ -207,16 +242,107 @@ function Join-QueryString([System.Collections.IDictionary] $Parameters) {
 
 function Get-DrcomStatus([string] $GatewayUrl) {
     $base = $GatewayUrl.TrimEnd('/')
-    $text = Invoke-GetText -Url "$base/drcom/chkstatus?callback=campusStatus"
-    return ConvertFrom-Jsonp $text
+    $text = Invoke-GetText -Url "$base/drcom/chkstatus?callback=campusStatus" -Operation '读取校园网状态'
+    return ConvertFrom-PortalResponse $text
 }
 
 function Get-PortalBase([string] $GatewayUrl) {
     $gateway = [uri]$GatewayUrl
-    if ($gateway.IsDefaultPort -or $gateway.Port -eq 80) {
-        return ('{0}://{1}:801/eportal/' -f $gateway.Scheme, $gateway.Host)
+    $portal = [System.UriBuilder]::new($gateway.Scheme, $gateway.Host, $gateway.Port, '/eportal/portal/')
+    if ($gateway.IsDefaultPort) {
+        # The AHU portal frontend uses 803 for HTTP and 804 for HTTPS.
+        $portal.Port = if ($gateway.Scheme -eq 'https') { 804 } else { 803 }
     }
-    return ('{0}://{1}:{2}/eportal/' -f $gateway.Scheme, $gateway.Host, $gateway.Port)
+    return $portal.Uri.AbsoluteUri
+}
+
+function Get-PortalContext([string] $GatewayUrl, [psobject] $Status) {
+    $ip = ''
+    $ipv6 = ''
+    foreach ($candidate in @($Status.v46ip, $Status.ss5, $Status.v4ip, $Status.myv6ip)) {
+        $address = $null
+        if (-not [ipaddress]::TryParse([string]$candidate, [ref]$address)) { continue }
+        if ($address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+            if (-not $ip -and -not $address.Equals([ipaddress]::Any)) { $ip = [string]$candidate }
+        }
+        elseif (-not $ipv6 -and -not $address.Equals([ipaddress]::IPv6Any)) {
+            $ipv6 = [string]$candidate
+        }
+    }
+    if (-not $ip -and -not $ipv6) { throw '未取得校园网分配的 IP 地址。' }
+
+    $mac = ([string]$Status.ss4) -replace '[:-]', ''
+    if (-not $mac) { $mac = '000000000000' }
+    $vlan = if ($null -ne $Status.vlanid) { $Status.vlanid } elseif ($null -ne $Status.vid) { $Status.vid } else { 1 }
+    $portalBase = Get-PortalBase $GatewayUrl
+    $referer = ([uri]$GatewayUrl).GetLeftPart([System.UriPartial]::Authority) + '/'
+    $configQuery = [ordered]@{
+        callback       = 'dr1'
+        program_index  = ''
+        page_index     = ''
+        wlan_vlan_id   = $vlan
+        wlan_user_ip   = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($ip))
+        wlan_user_ipv6 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($ipv6))
+        wlan_user_ssid = ''
+        wlan_user_areaid = ''
+        wlan_ac_ip     = ''
+        wlan_ap_mac    = '000000000000'
+        gw_id          = '000000000000'
+        jsVersion      = '4.X'
+        v              = Get-Random -Minimum 500 -Maximum 10500
+        lang           = 'zh'
+    }
+    $configUrl = $portalBase + 'page/loadConfig?' + (Join-QueryString $configQuery)
+    $configResponse = ConvertFrom-PortalResponse (Invoke-GetText -Url $configUrl -Operation '读取学校认证配置' -Referer $referer)
+    $config = $configResponse.data
+    if ([string]$configResponse.code -ne '1' -or -not $config.program_index -or -not $config.page_index) {
+        throw '学校认证服务器没有返回有效的登录配置。'
+    }
+    if ([string]$config.login_method -ne '1') {
+        throw '学校认证方式已变更，请通过学校门户登录。'
+    }
+
+    return [pscustomobject]@{
+        BaseUrl = $portalBase
+        Referer = $referer
+        IP      = $ip
+        IPv6    = $ipv6
+        Mac     = $mac
+        Vlan    = $vlan
+        Config  = $config
+    }
+}
+
+function Invoke-PortalRequest {
+    param(
+        [psobject] $Portal,
+        [string] $Action,
+        [string] $Operation,
+        [System.Collections.IDictionary] $Parameters
+    )
+
+    $query = [ordered]@{ callback = 'dr2' }
+    foreach ($name in $Parameters.Keys) { $query[$name] = $Parameters[$name] }
+    $query.program_index = $Portal.Config.program_index
+    $query.page_index = $Portal.Config.page_index
+    $query.jsVersion = '4.5.2'
+
+    # The portal's wire format XORs each UTF-8 byte with a key derived from the terminal IPv4.
+    $key = 0
+    foreach ($character in $Portal.IP.ToCharArray()) { $key = $key -bxor [int]$character }
+    foreach ($name in @($query.Keys)) {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$query[$name])
+        for ($index = 0; $index -lt $bytes.Length; $index++) {
+            $bytes[$index] = $bytes[$index] -bxor $key
+        }
+        $query[$name] = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    }
+    $query.encrypt = 1
+    $query.v = Get-Random -Minimum 500 -Maximum 10500
+    # The browser appends the UI language outside the encoded request fields.
+    $url = $Portal.BaseUrl + $Action + '?' + (Join-QueryString $query) + '&lang=zh'
+    $text = Invoke-GetText -Url $url -Operation $Operation -Referer $Portal.Referer
+    return ConvertFrom-PortalResponse $text
 }
 
 function Invoke-DrcomLogin {
@@ -227,25 +353,39 @@ function Invoke-DrcomLogin {
         [psobject] $Status
     )
 
-    $portalBase = Get-PortalBase $GatewayUrl
-    # The campus portal page obtains these values from /drcom/chkstatus before login.
-    $userIp = if ($Status.v46ip) { [string]$Status.v46ip } elseif ($Status.ss5) { [string]$Status.ss5 } else { '' }
-    $userMac = if ($Status.ss4) { [string]$Status.ss4 } else { '000000000000' }
+    $portal = Get-PortalContext $GatewayUrl $Status
+    $config = $portal.Config
+    if ('1' -in @([string]$config.captcha_enable, [string]$config.enable_slide_verify, [string]$config.enable_login_verify)) {
+        throw '学校门户要求验证，请在浏览器中完成登录。'
+    }
+    $useBase64 = [string]$config.no_filter_accandpwd -eq '1'
+    if ($useBase64) {
+        $Account = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Account))
+        $Password = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Password))
+    }
     $parameters = [ordered]@{
-        callback        = 'campusLogin'
-        login_method    = '1'
+        login_method    = $config.login_method
+        is_base64encode = [int]$useBase64
         user_account    = $Account
         user_password   = $Password
-        wlan_user_ip    = $userIp
-        wlan_user_ipv6  = ''
-        wlan_user_mac   = $userMac
+        wlan_user_ip    = $portal.IP
+        wlan_user_ipv6  = $portal.IPv6
+        wlan_user_mac   = $portal.Mac
+        wlan_vlan_id    = $portal.Vlan
         wlan_ac_ip      = ''
         wlan_ac_name    = ''
-        jsVersion       = '3.3.2'
-        v               = '1476'
+        authex_enable   = ''
+        uuid            = ''
+        terminal_type   = 1
+        lang            = 'zh-cn'
+        user_agent      = $script:PortalUserAgent
+        enable_r3       = $config.enable_r3
+        mac_type        = 0
+        rcn             = $config.rcn
+        operate         = 'portal_login'
+        business_type   = 0
     }
-    $text = Invoke-GetText -Url ($portalBase + '?c=Portal&a=login&' + (Join-QueryString $parameters))
-    return ConvertFrom-Jsonp $text
+    return Invoke-PortalRequest -Portal $portal -Action 'login' -Operation '提交校园网登录' -Parameters $parameters
 }
 
 function Invoke-DrcomLogout {
@@ -254,27 +394,21 @@ function Invoke-DrcomLogout {
         [psobject] $Status
     )
 
-    $portalBase = Get-PortalBase $GatewayUrl
-    $userIp = if ($Status.v46ip) { [string]$Status.v46ip } elseif ($Status.ss5) { [string]$Status.ss5 } else { '' }
-    $userMac = if ($Status.ss4) { [string]$Status.ss4 } else { '000000000000' }
+    $portal = Get-PortalContext $GatewayUrl $Status
     $parameters = [ordered]@{
-        callback        = 'campusLogout'
-        login_method    = '1'
+        login_method    = $portal.Config.login_method
         user_account    = 'drcom'
         user_password   = '123'
-        ac_logout       = '0'
-        register_mode   = '1'
-        wlan_user_ip    = $userIp
-        wlan_user_ipv6  = ''
-        wlan_vlan_id    = '0'
-        wlan_user_mac   = $userMac
+        ac_logout       = $portal.Config.ac_logout
+        register_mode   = $portal.Config.register_mode
+        wlan_user_ip    = $portal.IP
+        wlan_user_ipv6  = $portal.IPv6
+        wlan_vlan_id    = $portal.Vlan
+        wlan_user_mac   = $portal.Mac
         wlan_ac_ip      = ''
         wlan_ac_name    = ''
-        jsVersion       = '3.3.2'
-        v               = '4518'
     }
-    $text = Invoke-GetText -Url ($portalBase + '?c=Portal&a=logout&' + (Join-QueryString $parameters))
-    return ConvertFrom-Jsonp $text
+    return Invoke-PortalRequest -Portal $portal -Action 'logout' -Operation '提交校园网注销' -Parameters $parameters
 }
 
 function Add-Log([string] $Message) {
@@ -295,7 +429,7 @@ function Get-UiSettings {
         throw '检查间隔请输入 1 到 1440 之间的整数分钟。'
     }
     $gateway = $gatewayBox.Text.Trim().TrimEnd('/')
-    if (-not [uri]::IsWellFormedUriString($gateway, [System.UriKind]::Absolute)) {
+    if (-not [uri]::IsWellFormedUriString($gateway, [System.UriKind]::Absolute) -or ([uri]$gateway).Scheme -notin @('http', 'https')) {
         throw '认证地址不是有效的完整网址。'
     }
     $account = $accountBox.Text.Trim()
@@ -337,8 +471,15 @@ function Check-Connection {
     if ($script:IsChecking) { return }
     $script:IsChecking = $true
     try {
-        $settings = Get-UiSettings
-        Save-UiSettings $settings
+        try {
+            $settings = Get-UiSettings
+            Save-UiSettings $settings
+        }
+        catch {
+            Set-UiStatus '配置有误' ([System.Drawing.Color]::Firebrick)
+            Add-Log $_.Exception.Message
+            return
+        }
         Set-UiStatus '正在检查…' ([System.Drawing.Color]::FromArgb(35, 95, 180))
 
         if (Test-PublicInternet) {
@@ -366,10 +507,7 @@ function Check-Connection {
             Add-Log '登录成功。'
         }
         else {
-            $detail = if ([string]$result.msg -eq '0' -or [string]$result.msg -eq '1') {
-                '账号、密码或账号后缀不正确。'
-            }
-            elseif ($result.msg) { [string]$result.msg }
+            $detail = if ($result.msg) { [string]$result.msg }
             elseif ($result.Message) { [string]$result.Message }
             else { '服务器未返回成功结果。' }
             Set-UiStatus '重新登录失败' ([System.Drawing.Color]::Firebrick)
@@ -377,8 +515,8 @@ function Check-Connection {
         }
     }
     catch {
-        Set-UiStatus '配置有误' ([System.Drawing.Color]::Firebrick)
-        Add-Log $_.Exception.Message
+        Set-UiStatus '重新登录失败' ([System.Drawing.Color]::Firebrick)
+        Add-Log "登录失败：$($_.Exception.Message)"
     }
     finally {
         $script:IsChecking = $false
