@@ -256,6 +256,30 @@ function Get-PortalBase([string] $GatewayUrl) {
     return $portal.Uri.AbsoluteUri
 }
 
+function Get-PortalEncoding([string] $GatewayUrl, [string] $TerminalIP) {
+    # Read the gateway's Dr.COM frontend configuration as text without executing its JavaScript.
+    $scriptUrl = $GatewayUrl.TrimEnd('/') + '/a41.js'
+    $frontend = Invoke-GetText -Url $scriptUrl -Operation '读取门户编码设置'
+    $enabled = [regex]::Match($frontend, '(?m)^[ \t]*var\s+page_data_encrypt\s*=\s*[''"]?(?<mode>[01])[''"]?\s*;')
+    if (-not $enabled.Success) { throw '无法识别学校门户的请求编码设置。' }
+    if ($enabled.Groups['mode'].Value -eq '0') {
+        return [pscustomobject]@{ Enabled = $false; Key = 0 }
+    }
+
+    $mode = [regex]::Match($frontend, '(?m)^[ \t]*var\s+encryption_type\s*=\s*[''"]?(?<mode>[01])[''"]?\s*;')
+    if (-not $mode.Success) { throw '无法识别学校门户的编码模式。' }
+
+    $seed = $TerminalIP
+    if ($mode.Groups['mode'].Value -eq '1') {
+        $secret = [regex]::Match($frontend, '(?m)^[ \t]*var\s+secret_key\s*=\s*([''"])(?<seed>[^''"\r\n\\]*)\1\s*;')
+        if (-not $secret.Success) { throw '学校门户未提供可识别的编码密钥。' }
+        $seed = $secret.Groups['seed'].Value
+    }
+
+    $key = 0
+    foreach ($character in $seed.ToCharArray()) { $key = $key -bxor [int]$character }
+    return [pscustomobject]@{ Enabled = $true; Key = $key }
+}
 function Get-PortalContext([string] $GatewayUrl, [psobject] $Status) {
     $ip = ''
     $ipv6 = ''
@@ -310,6 +334,7 @@ function Get-PortalContext([string] $GatewayUrl, [psobject] $Status) {
         Mac     = $mac
         Vlan    = $vlan
         Config  = $config
+        Encoding = Get-PortalEncoding $GatewayUrl $ip
     }
 }
 
@@ -327,17 +352,17 @@ function Invoke-PortalRequest {
     $query.page_index = $Portal.Config.page_index
     $query.jsVersion = '4.5.2'
 
-    # The portal's wire format XORs each UTF-8 byte with a key derived from the terminal IPv4.
-    $key = 0
-    foreach ($character in $Portal.IP.ToCharArray()) { $key = $key -bxor [int]$character }
-    foreach ($name in @($query.Keys)) {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$query[$name])
-        for ($index = 0; $index -lt $bytes.Length; $index++) {
-            $bytes[$index] = $bytes[$index] -bxor $key
+    if ($Portal.Encoding.Enabled) {
+        # The frontend XORs each UTF-8 byte with the active key and sends lowercase hex.
+        foreach ($name in @($query.Keys)) {
+            $encoded = [System.Text.StringBuilder]::new()
+            foreach ($byte in [System.Text.Encoding]::UTF8.GetBytes([string]$query[$name])) {
+                [void]$encoded.Append(($byte -bxor $Portal.Encoding.Key).ToString('x2'))
+            }
+            $query[$name] = $encoded.ToString()
         }
-        $query[$name] = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+        $query.encrypt = 1
     }
-    $query.encrypt = 1
     $query.v = Get-Random -Minimum 500 -Maximum 10500
     # The browser appends the UI language outside the encoded request fields.
     $url = $Portal.BaseUrl + $Action + '?' + (Join-QueryString $query) + '&lang=zh'
