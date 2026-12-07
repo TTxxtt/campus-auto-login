@@ -158,12 +158,13 @@ function Invoke-GetText {
     param(
         [Parameter(Mandatory = $true)][string] $Url,
         [Parameter(Mandatory = $true)][string] $Operation,
-        [string] $Referer
+        [string] $Referer,
+        [int] $TimeoutMilliseconds = 8000
     )
 
     $request = [System.Net.HttpWebRequest]::Create($Url)
-    $request.Timeout = 8000
-    $request.ReadWriteTimeout = 8000
+    $request.Timeout = $TimeoutMilliseconds
+    $request.ReadWriteTimeout = $TimeoutMilliseconds
     $request.Proxy = $null
     $request.AllowAutoRedirect = $false
     $request.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
@@ -240,9 +241,9 @@ function Join-QueryString([System.Collections.IDictionary] $Parameters) {
     }) -join '&')
 }
 
-function Get-DrcomStatus([string] $GatewayUrl) {
+function Get-DrcomStatus([string] $GatewayUrl, [int] $TimeoutMilliseconds = 8000) {
     $base = $GatewayUrl.TrimEnd('/')
-    $text = Invoke-GetText -Url "$base/drcom/chkstatus?callback=campusStatus" -Operation '读取校园网状态'
+    $text = Invoke-GetText -Url "$base/drcom/chkstatus?callback=campusStatus" -Operation '读取校园网状态' -TimeoutMilliseconds $TimeoutMilliseconds
     return ConvertFrom-PortalResponse $text
 }
 
@@ -370,16 +371,39 @@ function Invoke-PortalRequest {
     return ConvertFrom-PortalResponse $text
 }
 
+function Get-PortalSessionState([psobject] $Portal) {
+    $result = Invoke-PortalRequest -Portal $Portal -Action 'online_list' -Operation '查询校园网认证状态' -Parameters ([ordered]@{
+        wlan_user_ip   = $Portal.IP
+        wlan_user_ipv6 = $Portal.IPv6
+        wlan_user_mac  = $Portal.Mac
+    })
+
+    $total = 0
+    if ([string]$result.result -in @('1', 'ok') -and [int]::TryParse([string]$result.total, [ref]$total) -and $total -ge 0) {
+        if ($total -gt 0) { return 'Online' }
+        return 'Offline'
+    }
+
+    # AHU returns this message instead of a count after a successful logout.
+    $message = ([string]$result.msg).Trim()
+    if ([string]$result.result -eq '0' -and $message -match '^获取用户在线信息数据为空[！!。.]?$') {
+        return 'Offline'
+    }
+    if ($message) { throw "学校门户未能确认认证状态。$message" }
+    throw '学校门户未返回可识别的认证状态。'
+}
+
 function Invoke-DrcomLogin {
     param(
         [string] $GatewayUrl,
         [string] $Account,
         [string] $Password,
-        [psobject] $Status
+        [psobject] $Status,
+        [psobject] $Portal
     )
 
-    $portal = Get-PortalContext $GatewayUrl $Status
-    $config = $portal.Config
+    if (-not $Portal) { $Portal = Get-PortalContext $GatewayUrl $Status }
+    $config = $Portal.Config
     if ('1' -in @([string]$config.captcha_enable, [string]$config.enable_slide_verify, [string]$config.enable_login_verify)) {
         throw '学校门户要求验证，请在浏览器中完成登录。'
     }
@@ -507,29 +531,51 @@ function Check-Connection {
         }
         Set-UiStatus '正在检查…' ([System.Drawing.Color]::FromArgb(35, 95, 180))
 
-        if (Test-PublicInternet) {
-            Set-UiStatus '已在线' ([System.Drawing.Color]::FromArgb(18, 125, 68))
-            Add-Log '公网可访问，校园网在线，无需重新登录。'
+        $publicOnline = Test-PublicInternet
+        try {
+            $status = Get-DrcomStatus -GatewayUrl $settings.GatewayUrl -TimeoutMilliseconds 2500
+        }
+        catch {
+            if ($publicOnline) {
+                Set-UiStatus '公网在线，校园网未确认' ([System.Drawing.Color]::DimGray)
+                Add-Log "公网可访问。校园网网关未确认，本轮跳过校园网登录。$($_.Exception.Message)"
+            }
+            else {
+                Set-UiStatus '无法连接校园网网关' ([System.Drawing.Color]::Firebrick)
+                Add-Log "公网探测失败。$($_.Exception.Message)"
+            }
             return
         }
 
         try {
-            # The Portal login API needs the local terminal data returned by this endpoint.
-            $status = Get-DrcomStatus $settings.GatewayUrl
+            $portal = Get-PortalContext $settings.GatewayUrl $status
+            $sessionState = Get-PortalSessionState $portal
         }
         catch {
-            Set-UiStatus '无法连接认证服务器' ([System.Drawing.Color]::Firebrick)
-            Add-Log "检查失败：$($_.Exception.Message)"
+            Set-UiStatus '校园网认证状态未确认' ([System.Drawing.Color]::DarkOrange)
+            Add-Log "本轮未确认校园网认证状态，跳过登录。$($_.Exception.Message)"
             return
         }
 
-        Set-UiStatus '已掉线，正在登录…' ([System.Drawing.Color]::DarkOrange)
-        Add-Log '检测到校园网掉线，尝试自动登录。'
+        if ($sessionState -eq 'Online') {
+            if ($publicOnline) {
+                Set-UiStatus '校园网已认证' ([System.Drawing.Color]::FromArgb(18, 125, 68))
+                Add-Log '学校门户确认当前会话在线，公网探测通过。'
+            }
+            else {
+                Set-UiStatus '校园网已认证，公网探测失败' ([System.Drawing.Color]::DarkOrange)
+                Add-Log '学校门户确认当前会话在线，公网探测失败。'
+            }
+            return
+        }
+
+        Set-UiStatus '校园网未认证，正在登录…' ([System.Drawing.Color]::DarkOrange)
+        Add-Log '学校门户确认当前会话未认证，尝试自动登录。'
         $fullAccount = $settings.Account + $settings.AccountSuffix
-        $result = Invoke-DrcomLogin -GatewayUrl $settings.GatewayUrl -Account $fullAccount -Password $settings.Password -Status $status
+        $result = Invoke-DrcomLogin -GatewayUrl $settings.GatewayUrl -Account $fullAccount -Password $settings.Password -Status $status -Portal $portal
         if ([string]$result.result -eq '1' -or [string]$result.result -eq 'ok') {
-            Set-UiStatus '已重新登录' ([System.Drawing.Color]::FromArgb(18, 125, 68))
-            Add-Log '登录成功。'
+            Set-UiStatus '校园网已重新登录' ([System.Drawing.Color]::FromArgb(18, 125, 68))
+            Add-Log '学校门户返回登录成功。'
         }
         else {
             $detail = if ($result.msg) { [string]$result.msg }
@@ -647,7 +693,7 @@ $title.AutoSize = $true
 $form.Controls.Add($title)
 
 $hint = New-Object System.Windows.Forms.Label
-$hint.Text = '手动启动后，每 5 分钟检查一次；掉线时自动重新认证。'
+$hint.Text = '定时检查公网和校园网认证状态，未认证时自动登录。'
 $hint.ForeColor = [System.Drawing.Color]::DimGray
 $hint.Location = New-Object System.Drawing.Point(26, 52)
 $hint.AutoSize = $true
