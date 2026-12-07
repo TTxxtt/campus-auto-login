@@ -710,11 +710,16 @@ $saveButton.Size = New-Object System.Drawing.Size(124, 30)
 $form.Controls.Add($saveButton)
 
 $autoStartCheck = New-Object System.Windows.Forms.CheckBox
-$autoStartCheck.Text = '开机自动启动，并自动登录后开启守护（已启用）'
+$autoStartCheck.Text = '开机自动启动（登录后自动开启守护）'
 $autoStartCheck.Location = New-Object System.Drawing.Point(122, 294)
-$autoStartCheck.Size = New-Object System.Drawing.Size(330, 24)
-$autoStartCheck.Enabled = $false
+$autoStartCheck.Size = New-Object System.Drawing.Size(240, 24)
 $form.Controls.Add($autoStartCheck)
+$autoStartHint = New-Object System.Windows.Forms.Label
+$autoStartHint.Text = '取消勾选即关闭，立即生效。'
+$autoStartHint.ForeColor = [System.Drawing.Color]::DimGray
+$autoStartHint.Location = New-Object System.Drawing.Point(366, 296)
+$autoStartHint.Size = New-Object System.Drawing.Size(210, 22)
+$form.Controls.Add($autoStartHint)
 
 $statusCaption = New-Object System.Windows.Forms.Label
 $statusCaption.Text = '当前状态'
@@ -800,9 +805,9 @@ function Hide-ToNotificationArea {
 }
 
 $script:SavedSettings = Read-Settings
-$script:SavedSettings.AutoStart = $true
+# Respect the saved preference instead of forcing auto-start on at every launch.
+Set-AutoStart ([bool]$script:SavedSettings.AutoStart)
 Save-Settings $script:SavedSettings
-Set-AutoStart $true
 $gatewayBox.Text = $script:SavedSettings.GatewayUrl
 $accountBox.Text = $script:SavedSettings.Account
 $suffixBox.Text = $script:SavedSettings.AccountSuffix
@@ -817,6 +822,37 @@ if ($script:SavedSettings.EncryptedPassword) {
         Add-Log '旧版密码无法迁移，请重新输入密码后保存配置。'
     }
 }
+
+$autoStartCheck.Add_CheckedChanged({
+    $enabled = [bool]$autoStartCheck.Checked
+    $previous = [bool]$script:SavedSettings.AutoStart
+    if ($enabled -eq $previous) { return }
+
+    try {
+        Set-AutoStart $enabled
+        $script:SavedSettings.AutoStart = $enabled
+        try {
+            Save-Settings $script:SavedSettings
+        }
+        catch {
+            $script:SavedSettings.AutoStart = $previous
+            Set-AutoStart $previous
+            throw
+        }
+    }
+    catch {
+        $autoStartCheck.Checked = $previous
+        Add-Log "修改开机自动启动设置失败：$($_.Exception.Message)"
+        return
+    }
+
+    if ($enabled) {
+        Add-Log '已开启开机自动启动。'
+    }
+    else {
+        Add-Log '已关闭开机自动启动，开机将不再自动运行本程序。'
+    }
+})
 
 $script:Timer.Add_Tick({
     if ($script:IsRunning) { Check-Connection }
