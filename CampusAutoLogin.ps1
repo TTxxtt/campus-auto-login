@@ -257,30 +257,6 @@ function Get-PortalBase([string] $GatewayUrl) {
     return $portal.Uri.AbsoluteUri
 }
 
-function Get-PortalEncoding([string] $GatewayUrl, [string] $TerminalIP) {
-    # Read the gateway's Dr.COM frontend configuration as text without executing its JavaScript.
-    $scriptUrl = $GatewayUrl.TrimEnd('/') + '/a41.js'
-    $frontend = Invoke-GetText -Url $scriptUrl -Operation '读取门户编码设置'
-    $enabled = [regex]::Match($frontend, '(?m)^[ \t]*var\s+page_data_encrypt\s*=\s*[''"]?(?<mode>[01])[''"]?\s*;')
-    if (-not $enabled.Success) { throw '无法识别学校门户的请求编码设置。' }
-    if ($enabled.Groups['mode'].Value -eq '0') {
-        return [pscustomobject]@{ Enabled = $false; Key = 0 }
-    }
-
-    $mode = [regex]::Match($frontend, '(?m)^[ \t]*var\s+encryption_type\s*=\s*[''"]?(?<mode>[01])[''"]?\s*;')
-    if (-not $mode.Success) { throw '无法识别学校门户的编码模式。' }
-
-    $seed = $TerminalIP
-    if ($mode.Groups['mode'].Value -eq '1') {
-        $secret = [regex]::Match($frontend, '(?m)^[ \t]*var\s+secret_key\s*=\s*([''"])(?<seed>[^''"\r\n\\]*)\1\s*;')
-        if (-not $secret.Success) { throw '学校门户未提供可识别的编码密钥。' }
-        $seed = $secret.Groups['seed'].Value
-    }
-
-    $key = 0
-    foreach ($character in $seed.ToCharArray()) { $key = $key -bxor [int]$character }
-    return [pscustomobject]@{ Enabled = $true; Key = $key }
-}
 function Get-PortalContext([string] $GatewayUrl, [psobject] $Status) {
     $ip = ''
     $ipv6 = ''
@@ -328,15 +304,60 @@ function Get-PortalContext([string] $GatewayUrl, [psobject] $Status) {
     }
 
     return [pscustomobject]@{
-        BaseUrl = $portalBase
-        Referer = $referer
-        IP      = $ip
-        IPv6    = $ipv6
-        Mac     = $mac
-        Vlan    = $vlan
-        Config  = $config
-        Encoding = Get-PortalEncoding $GatewayUrl $ip
+        BaseUrl    = $portalBase
+        Referer    = $referer
+        IP         = $ip
+        IPv6       = $ipv6
+        Mac        = $mac
+        Vlan       = $vlan
+        Config     = $config
+        RequestKey = $null
     }
+}
+
+function Get-PortalScriptSetting([string] $ScriptText, [string] $Name) {
+    # Read literal settings from the served frontend; never execute downloaded script.
+    $pattern = '(?m)^[ \t]*(?:var[ \t]+)?' + [regex]::Escape($Name) +
+        '[ \t]*=[ \t]*(?<quote>["''])(?<value>[^"''\\\r\n]*)\k<quote>[ \t]*;'
+    $match = [regex]::Match($ScriptText, $pattern)
+    if ($match.Success) { return $match.Groups['value'].Value }
+}
+
+function Get-PortalRequestKey([uri] $Page, [string] $TerminalIP) {
+    $pageOrigin = $page.GetLeftPart([System.UriPartial]::Authority)
+    $html = Invoke-GetText -Url $page.AbsoluteUri -Operation '读取学校登录页'
+    $asset = $null
+    foreach ($scriptTag in [regex]::Matches($html, '(?is)<script\b[^>]*?\s+src\s*=\s*(?<quote>["''])(?<src>[^"'']+)\k<quote>')) {
+        $src = [System.Net.WebUtility]::HtmlDecode($scriptTag.Groups['src'].Value)
+        $candidate = $null
+        if ([uri]::TryCreate($page, $src, [ref]$candidate) -and
+            $candidate.GetLeftPart([System.UriPartial]::Authority) -ceq $pageOrigin -and
+            $candidate.AbsolutePath -match '^/a\d+\.js$') {
+            $asset = $candidate
+            break
+        }
+    }
+    if (-not $asset) { throw '学校登录页未提供可识别的认证脚本，请在浏览器中登录。' }
+
+    $scriptText = Invoke-GetText -Url $asset.AbsoluteUri -Operation '读取学校认证参数' -Referer $page.AbsoluteUri
+    $enabled = Get-PortalScriptSetting $scriptText 'page_data_encrypt'
+    $mode = Get-PortalScriptSetting $scriptText 'encryption_type'
+    $apg = Get-PortalScriptSetting $scriptText 'apg_switch'
+    if ($enabled -ne '1' -or $mode -notin @('0', '1') -or ($apg -and $apg -ne '0')) {
+        throw '学校门户使用了此程序不支持的认证参数格式，请在浏览器中登录。'
+    }
+
+    # The frontend declares whether to use the terminal IP or its public encoding seed.
+    $seed = $TerminalIP
+    if ($mode -eq '1') {
+        $seed = Get-PortalScriptSetting $scriptText 'secret_key'
+        if ($seed -cnotmatch '^[\x21-\x7e]+$') {
+            throw '学校登录页未提供可用的认证参数，请在浏览器中登录。'
+        }
+    }
+    $key = 0
+    foreach ($character in $seed.ToCharArray()) { $key = $key -bxor [int]$character }
+    return $key
 }
 
 function Invoke-PortalRequest {
@@ -353,17 +374,22 @@ function Invoke-PortalRequest {
     $query.page_index = $Portal.Config.page_index
     $query.jsVersion = '4.5.2'
 
-    if ($Portal.Encoding.Enabled) {
-        # The frontend XORs each UTF-8 byte with the active key and sends lowercase hex.
-        foreach ($name in @($query.Keys)) {
-            $encoded = [System.Text.StringBuilder]::new()
-            foreach ($byte in [System.Text.Encoding]::UTF8.GetBytes([string]$query[$name])) {
-                [void]$encoded.Append(($byte -bxor $Portal.Encoding.Key).ToString('x2'))
-            }
-            $query[$name] = $encoded.ToString()
-        }
-        $query.encrypt = 1
+    # Reuse the verified format for status, login, and logout within this check.
+    if ($null -eq $Portal.RequestKey) {
+        $Portal.RequestKey = Get-PortalRequestKey -Page $Portal.Referer -TerminalIP $Portal.IP
     }
+    $key = $Portal.RequestKey
+    if ($key -isnot [int] -or $key -lt 0 -or $key -gt 255) {
+        throw '没有可用的学校门户编码设置，请在浏览器中登录。'
+    }
+    foreach ($name in @($query.Keys)) {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$query[$name])
+        for ($index = 0; $index -lt $bytes.Length; $index++) {
+            $bytes[$index] = $bytes[$index] -bxor $key
+        }
+        $query[$name] = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    }
+    $query.encrypt = 1
     $query.v = Get-Random -Minimum 500 -Maximum 10500
     # The browser appends the UI language outside the encoded request fields.
     $url = $Portal.BaseUrl + $Action + '?' + (Join-QueryString $query) + '&lang=zh'
