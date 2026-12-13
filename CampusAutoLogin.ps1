@@ -15,7 +15,7 @@ $script:AppName = '校园网自动登录'
 $script:PortalUserAgent = 'CampusAutoLogin/2.0 (Windows)'
 $script:ConfigDirectory = Join-Path $env:APPDATA 'CampusAutoLogin'
 $script:ConfigPath = Join-Path $script:ConfigDirectory 'settings.json'
-$script:StartupPath = Join-Path ([Environment]::GetFolderPath('Startup')) 'CampusAutoLogin.cmd'
+$script:StartupDirectory = [Environment]::GetFolderPath('Startup')
 $script:Timer = New-Object System.Windows.Forms.Timer
 $script:IsChecking = $false
 $script:IsRunning = $false
@@ -144,13 +144,32 @@ function Save-Settings {
 function Set-AutoStart {
     param([bool] $Enabled)
 
+    $legacy = Join-Path $script:StartupDirectory 'CampusAutoLogin.cmd'
+    $path = Join-Path $script:StartupDirectory 'CampusAutoLogin.lnk'
     if ($Enabled) {
-        # Per-user Startup avoids administrator privileges. It only invokes this local script.
-        $launcher = "@echo off`r`npowershell.exe -NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -AutoStart`r`n"
-        Set-Content -LiteralPath $script:StartupPath -Value $launcher -Encoding ASCII
+        # Launch through a GUI host: a hidden PowerShell cannot hide its parent cmd.exe.
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($path)
+        $launcher = Join-Path $PSScriptRoot 'CampusAutoLogin.vbs'
+        $target = Join-Path $env:SystemRoot 'System32\wscript.exe'
+        $arguments = '"{0}" -AutoStart' -f $launcher
+        if (-not (Test-Path -LiteralPath $launcher)) {
+            # Keep upgrades that copied only the .ps1 working.
+            $target = Join-Path $PSHOME 'powershell.exe'
+            $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -AutoStart' -f $PSCommandPath
+        }
+        if ($link.TargetPath -ne $target -or $link.Arguments -ne $arguments) {
+            $link.TargetPath = $target
+            $link.Arguments = $arguments
+            $link.WorkingDirectory = $PSScriptRoot
+            $link.Save()
+        }
     }
-    elseif (Test-Path -LiteralPath $script:StartupPath) {
-        Remove-Item -LiteralPath $script:StartupPath -Force
+    elseif (Test-Path -LiteralPath $path) {
+        Remove-Item -LiteralPath $path -Force
+    }
+    if (Test-Path -LiteralPath $legacy) {
+        Remove-Item -LiteralPath $legacy -Force
     }
 }
 
